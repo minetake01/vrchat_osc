@@ -15,6 +15,11 @@ pub enum Error {
     Hyper(#[from] hyper::Error),
     #[error("HTTP library error: {0}")]
     Http(#[from] axum::http::Error), // Errors from constructing HTTP requests/responses.
+    #[error("HTTP request failed with status {status}: {body}")]
+    UnexpectedStatus {
+        status: axum::http::StatusCode,
+        body: String,
+    },
     #[error("Serde JSON deserialization error: {0}")]
     Serde(#[from] serde_json::Error),
 }
@@ -70,14 +75,71 @@ where
 
     // Send the request using the sender obtained from the handshake.
     let res = sender.send_request(req).await?;
+    let status = res.status();
 
     // Collect the entire response body.
     // `res.collect()` consumes the body and returns a future that resolves to the aggregated body.
-    let body_bytes = res.collect().await?.aggregate(); // Aggregate chunks into a single buffer.
+    let body_bytes = res.collect().await?.to_bytes();
+
+    if !status.is_success() {
+        return Err(Error::UnexpectedStatus {
+            status,
+            body: String::from_utf8_lossy(&body_bytes).into_owned(),
+        });
+    }
 
     // Deserialize the response body from JSON.
     // `body.reader()` provides a `BufRead` interface over the buffered body data.
     let data: F = serde_json::from_reader(body_bytes.reader())?;
 
     Ok((data, connected_addr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{http::StatusCode, response::IntoResponse, routing::get, Json, Router};
+    use tokio::net::TcpListener;
+
+    async fn spawn_test_server() -> SocketAddr {
+        let app = Router::new()
+            .route("/ok", get(|| async { Json(serde_json::json!({ "ok": true })) }))
+            .route(
+                "/missing",
+                get(|| async { (StatusCode::NOT_FOUND, "OSC Path not found").into_response() }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn fetch_returns_unexpected_status_for_non_success_response() {
+        let addr = spawn_test_server().await;
+
+        let err = fetch::<_, serde_json::Value>(addr, "/missing")
+            .await
+            .unwrap_err();
+
+        match err {
+            Error::UnexpectedStatus { status, body } => {
+                assert_eq!(status, StatusCode::NOT_FOUND);
+                assert_eq!(body, "OSC Path not found");
+            }
+            other => panic!("expected UnexpectedStatus, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_deserializes_success_response() {
+        let addr = spawn_test_server().await;
+
+        let (value, peer) = fetch::<_, serde_json::Value>(addr, "/ok").await.unwrap();
+
+        assert_eq!(peer, addr);
+        assert_eq!(value, serde_json::json!({ "ok": true }));
+    }
 }
