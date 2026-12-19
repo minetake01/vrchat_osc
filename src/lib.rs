@@ -55,7 +55,7 @@ pub enum Error {
     IoError(#[from] std::io::Error),
     #[error("Fetch error: {0}")]
     FetchError(#[from] fetch::Error),
-    #[error("No valid network interface found: no non-loopback IPv4 address available")]
+    #[error("No valid network interface found: no non-loopback IPv4 default route available")]
     NoValidInterface,
     #[error("A service is already registered under the mDNS instance name {0}")]
     ServiceAlreadyRegistered(String),
@@ -132,27 +132,19 @@ pub struct VRChatOsc {
         Arc<RwLock<Option<Arc<dyn Fn(ServiceType) + Send + Sync + 'static>>>>,
 }
 
-/// Finds the first non-loopback IPv4 address among the local interfaces.
+/// Determines the local IPv4 address associated with the OS default route.
 ///
-/// The interfaces are scanned in the order the OS reports them and the first
-/// IPv4 address that is not a loopback address is returned. Link state is not
-/// inspected, so on a host with several interfaces (VPNs, virtual adapters) the
-/// result may not be the interface that reaches VRChat. Pass `Some(ip)` to
-/// [`VRChatOsc::new`] when that matters.
-///
-/// # Returns
-/// A non-loopback IPv4 address, or None if no suitable interface is found.
-fn find_non_loopback_ipv4() -> Option<IpAddr> {
-    if let Ok(interfaces) = if_addrs::get_if_addrs() {
-        for iface in interfaces {
-            if let std::net::IpAddr::V4(ipv4) = iface.addr.ip() {
-                if !ipv4.is_loopback() {
-                    return Some(IpAddr::V4(ipv4));
-                }
-            }
-        }
+/// Connects a temporary UDP socket to an RFC 5737 TEST-NET-1 address without
+/// sending packets so the OS routing table selects the outbound interface.
+/// On hosts with a full-tunnel VPN or no default route, pass `Some(ip)` to
+/// [`VRChatOsc::new`] explicitly.
+fn find_default_route_ipv4() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 80)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        ip if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+        _ => None,
     }
-    None
 }
 
 /// Finds the local IP address that can reach the given destination IP.
@@ -266,7 +258,7 @@ impl VRChatOsc {
     pub async fn new(osc_ip: Option<IpAddr>) -> Result<Self, Error> {
         let osc_ip = match osc_ip {
             Some(ip) => ip,
-            None => find_non_loopback_ipv4().ok_or(Error::NoValidInterface)?,
+            None => find_default_route_ipv4().ok_or(Error::NoValidInterface)?,
         };
         let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await?;
 
@@ -329,7 +321,7 @@ impl VRChatOsc {
     pub async fn set_osc_ip(&self, ip: Option<IpAddr>) -> Result<(), Error> {
         let ip = match ip {
             Some(ip) => ip,
-            None => find_non_loopback_ipv4().ok_or(Error::NoValidInterface)?,
+            None => find_default_route_ipv4().ok_or(Error::NoValidInterface)?,
         };
         *self.osc_ip.write().await = ip;
         let advertised_ip = find_local_ip_for_destination(ip)?;
