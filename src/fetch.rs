@@ -63,13 +63,18 @@ where
         }
     });
 
-    // Construct the full URL for the request.
-    // Using `connected_addr` ensures we use the specific IP and port we connected to.
-    let url = format!("http://{}{}", connected_addr, path);
+    // Construct the origin-form request target (RFC 9112 Section 3.2.1).
+    let request_target: std::borrow::Cow<'_, str> = if path.is_empty() {
+        std::borrow::Cow::Borrowed("/")
+    } else if path.starts_with('/') {
+        std::borrow::Cow::Borrowed(path)
+    } else {
+        std::borrow::Cow::Owned(format!("/{path}"))
+    };
 
     // Build the HTTP GET request.
     let req = hyper::Request::builder()
-        .uri(url)
+        .uri(request_target.as_ref())
         .header(hyper::header::HOST, connected_addr.to_string())
         .body(Empty::<hyper::body::Bytes>::new())?;
 
@@ -103,7 +108,18 @@ mod tests {
 
     async fn spawn_test_server() -> SocketAddr {
         let app = Router::new()
-            .route("/ok", get(|| async { Json(serde_json::json!({ "ok": true })) }))
+            .route(
+                "/",
+                get(|uri: axum::http::Uri| async move {
+                    Json(serde_json::json!({ "uri": uri.to_string() }))
+                }),
+            )
+            .route(
+                "/ok",
+                get(|uri: axum::http::Uri| async move {
+                    Json(serde_json::json!({ "ok": true, "uri": uri.to_string() }))
+                }),
+            )
             .route(
                 "/missing",
                 get(|| async { (StatusCode::NOT_FOUND, "OSC Path not found").into_response() }),
@@ -140,6 +156,17 @@ mod tests {
         let (value, peer) = fetch::<_, serde_json::Value>(addr, "/ok").await.unwrap();
 
         assert_eq!(peer, addr);
-        assert_eq!(value, serde_json::json!({ "ok": true }));
+        assert_eq!(value, serde_json::json!({ "ok": true, "uri": "/ok" }));
+    }
+
+    #[tokio::test]
+    async fn fetch_normalizes_empty_and_relative_paths_to_origin_form() {
+        let addr = spawn_test_server().await;
+
+        let (root_val, _) = fetch::<_, serde_json::Value>(addr, "").await.unwrap();
+        assert_eq!(root_val, serde_json::json!({ "uri": "/" }));
+
+        let (rel_val, _) = fetch::<_, serde_json::Value>(addr, "ok").await.unwrap();
+        assert_eq!(rel_val, serde_json::json!({ "ok": true, "uri": "/ok" }));
     }
 }
