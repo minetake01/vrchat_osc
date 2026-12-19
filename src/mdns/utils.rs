@@ -97,7 +97,12 @@ pub async fn setup_multicast_socket(
             // Find the interface index for the advertised IPv6 address
             let if_addrs = if_addrs::get_if_addrs()
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-            let if_index = get_interface_index(&advertised_ip, &if_addrs).unwrap_or(0);
+            let if_index = get_interface_index(&advertised_ip, &if_addrs).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("No network interface found for IPv6 address {ipv6}"),
+                )
+            })?;
             socket.join_multicast_v6(&MDNS_IPV6_ADDR, if_index)?;
             log::debug!(
                 "Joined mDNS IPv6 multicast group on interface {} with index {}",
@@ -234,116 +239,95 @@ pub fn create_mdns_response_message(
     message
 }
 
-/// Extracts service instance information (name, IP address, port) from a received mDNS `Message`.
-///
-/// This function is designed to parse the specific mDNS packet format that `convert_to_message` creates.
-/// It looks for PTR, SRV, and A/AAAA records to reconstruct the service details.
-///
-/// # Arguments
-/// * `message` - The parsed mDNS `Message` object (typically a response).
-///
-/// # Returns
-/// An `Option<(Name, SocketAddr)>` containing the service instance name and its socket address
-/// if all necessary information is found. Returns `None` otherwise.
-pub fn extract_service_info(message: &Message) -> Option<(Name, SocketAddr)> {
-    // We expect the following records for a complete service announcement:
-    // 1. PTR record: `service_type.local. PTR instance_name.local.` (in Answers or Additionals)
-    // 2. SRV record: `instance_name.local. SRV priority weight port target_host.local.` (in Additionals or Answers)
-    // 3. A/AAAA record: `target_host.local. A/AAAA ip_address` (in Additionals or Answers)
+/// A service record extracted from an incoming mDNS response message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtractedService {
+    /// Active service announcement with a non-zero TTL.
+    Announcement { name: Name, addr: SocketAddr },
+    /// Goodbye packet (RFC 6762 Section 10.1) indicating a service is shutting down (TTL == 0).
+    Goodbye { name: Name },
+}
 
-    let mut ptr_instance_name: Option<Name> = None;
-    let mut srv_target_name: Option<Name> = None;
-    let mut srv_port: Option<u16> = None;
-    let mut srv_actual_target_host: Option<Name> = None;
+/// Extracts all service announcements and goodbye notices from a received mDNS `Message`.
+///
+/// Correlates PTR -> SRV -> A/AAAA records by owner/target name so responses containing
+/// multiple services or both A and AAAA records are handled accurately. Records with
+/// `TTL == 0` are reported as [`ExtractedService::Goodbye`] per RFC 6762 Section 10.1.
+pub fn extract_service_infos(message: &Message) -> Vec<ExtractedService> {
+    let mut ptrs: Vec<(Name, u32)> = Vec::new();
+    let mut srvs: Vec<(&Name, u16, &Name, u32)> = Vec::new();
+    let mut addrs: Vec<(&Name, IpAddr, u32)> = Vec::new();
 
-    let mut ip_address: Option<IpAddr> = None;
-    let mut ip_owner_name: Option<Name> = None;
-
-    // Iterate through all records in both Answers and Additional sections.
     for record in message.answers.iter().chain(message.additionals.iter()) {
         match &record.data {
             RData::PTR(ptr_data) => {
-                // PTR record: owner is service_type, data is instance_name
-                if ptr_instance_name.is_none() {
-                    ptr_instance_name = Some(ptr_data.0.clone());
-                    log::trace!("Found PTR record: {} -> {}", record.name, ptr_data.0);
-                }
+                ptrs.push((ptr_data.0.clone(), record.ttl));
             }
             RData::SRV(srv_data) => {
-                // SRV record: owner is instance_name (or srv_target_name)
-                if srv_target_name.is_none() && srv_port.is_none() {
-                    srv_target_name = Some(record.name.clone());
-                    srv_port = Some(srv_data.port);
-                    srv_actual_target_host = Some(srv_data.target.clone());
-                    log::trace!(
-                        "Found SRV record: {} port {} target {}",
-                        record.name,
-                        srv_data.port,
-                        srv_data.target
-                    );
-                }
+                srvs.push((&record.name, srv_data.port, &srv_data.target, record.ttl));
             }
             RData::A(a_data) => {
-                // A record: owner is target_host from SRV (or instance_name)
-                if ip_address.is_none() {
-                    ip_address = Some(IpAddr::V4(a_data.0));
-                    ip_owner_name = Some(record.name.clone());
-                    log::trace!("Found A record: {} -> {}", record.name, a_data.0);
-                }
+                addrs.push((&record.name, IpAddr::V4(a_data.0), record.ttl));
             }
             RData::AAAA(aaaa_data) => {
-                // AAAA record: owner is target_host from SRV (or instance_name)
-                if ip_address.is_none() {
-                    ip_address = Some(IpAddr::V6(aaaa_data.0));
-                    ip_owner_name = Some(record.name.clone());
-                    log::trace!("Found AAAA record: {} -> {}", record.name, aaaa_data.0);
-                }
+                addrs.push((&record.name, IpAddr::V6(aaaa_data.0), record.ttl));
             }
-            _ => {} // Ignore other record types
+            _ => {}
         }
     }
 
-    if let (
-        Some(instance_name),
-        Some(srv_owner),
-        Some(port),
-        Some(srv_target),
-        Some(ip_addr_val),
-        Some(ip_owner),
-    ) = (
-        ptr_instance_name.clone(),
-        srv_target_name.clone(),
-        srv_port,
-        srv_actual_target_host.clone(),
-        ip_address,
-        ip_owner_name.clone(),
-    ) {
-        if srv_owner == instance_name && ip_owner == srv_target {
-            log::trace!(
-                "Successfully extracted service info: Name='{}', IP='{}', Port='{}'",
-                instance_name,
-                ip_addr_val,
-                port
-            );
-            return Some((instance_name, SocketAddr::new(ip_addr_val, port)));
-        } else {
-            log::warn!(
-                "Inconsistent records for service extraction. PTR instance: {}, SRV owner: {}, SRV target: {}, IP owner: {}",
-                instance_name, srv_owner, srv_target, ip_owner
-            );
+    let mut results = Vec::new();
+    for (instance_name, ptr_ttl) in ptrs {
+        if ptr_ttl == 0 {
+            results.push(ExtractedService::Goodbye {
+                name: instance_name,
+            });
+            continue;
         }
-    } else {
-        log::trace!("Could not extract complete service info. Missing one or more required records. PTR: {:?}, SRV_Owner: {:?}, Port: {:?}, SRV_Target: {:?}, IP: {:?}, IP_Owner: {:?}",
-            ptr_instance_name.as_ref().map(|n| n.to_utf8()),
-            srv_target_name.as_ref().map(|n| n.to_utf8()),
-            srv_port,
-            srv_actual_target_host.as_ref().map(|n| n.to_utf8()),
-            ip_address,
-            ip_owner_name.as_ref().map(|n| n.to_utf8())
-        );
+
+        let Some(&(_, port, srv_target, srv_ttl)) = srvs
+            .iter()
+            .find(|(owner, _, _, _)| **owner == instance_name)
+        else {
+            continue;
+        };
+
+        if srv_ttl == 0 {
+            results.push(ExtractedService::Goodbye {
+                name: instance_name,
+            });
+            continue;
+        }
+
+        // Prefer an active IPv4 A record for the SRV target, falling back to an active AAAA record.
+        let matching_addrs: Vec<(IpAddr, u32)> = addrs
+            .iter()
+            .filter(|(owner, _, _)| **owner == *srv_target)
+            .map(|(_, ip, ttl)| (*ip, *ttl))
+            .collect();
+
+        if matching_addrs.is_empty() {
+            continue;
+        }
+
+        let active_ip = matching_addrs
+            .iter()
+            .find(|(ip, ttl)| ip.is_ipv4() && *ttl > 0)
+            .or_else(|| matching_addrs.iter().find(|(_, ttl)| *ttl > 0))
+            .map(|(ip, _)| *ip);
+
+        match active_ip {
+            Some(ip) => results.push(ExtractedService::Announcement {
+                name: instance_name,
+                addr: SocketAddr::new(ip, port),
+            }),
+            None => results.push(ExtractedService::Goodbye {
+                name: instance_name,
+            }),
+        }
     }
 
-    None
+    results
 }
 
 #[cfg(test)]
@@ -409,10 +393,85 @@ mod tests {
             let received = Message::from_bytes(&bytes).unwrap();
 
             assert_eq!(
-                extract_service_info(&received),
-                Some((instance_name(), expected))
+                extract_service_infos(&received),
+                vec![ExtractedService::Announcement {
+                    name: instance_name(),
+                    addr: expected,
+                }]
             );
         }
+    }
+
+    #[test]
+    fn extract_service_infos_handles_multiple_services_and_prefers_ipv4() {
+        let osc_name = Name::from_ascii("VRChat-Client-1._osc._udp.local.").unwrap();
+        let oscq_name = Name::from_ascii("VRChat-Client-1._oscjson._tcp.local.").unwrap();
+        let host = Name::from_ascii("vrchat-host.local.").unwrap();
+
+        let mut msg = Message::response(0, OpCode::Query);
+        msg.add_answer(Record::from_rdata(
+            Name::from_ascii("_osc._udp.local.").unwrap(),
+            120,
+            RData::PTR(PTR(osc_name.clone())),
+        ));
+        msg.add_answer(Record::from_rdata(
+            Name::from_ascii("_oscjson._tcp.local.").unwrap(),
+            120,
+            RData::PTR(PTR(oscq_name.clone())),
+        ));
+        msg.add_additional(Record::from_rdata(
+            oscq_name.clone(),
+            120,
+            RData::SRV(SRV::new(0, 0, 50000, host.clone())),
+        ));
+        msg.add_additional(Record::from_rdata(
+            osc_name.clone(),
+            120,
+            RData::SRV(SRV::new(0, 0, 9000, host.clone())),
+        ));
+        // AAAA appears before A; IPv4 should still be preferred.
+        msg.add_additional(Record::from_rdata(
+            host.clone(),
+            120,
+            RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
+        ));
+        msg.add_additional(Record::from_rdata(
+            host,
+            120,
+            RData::A(A(Ipv4Addr::new(192, 168, 1, 20))),
+        ));
+
+        let extracted = extract_service_infos(&msg);
+        assert_eq!(
+            extracted,
+            vec![
+                ExtractedService::Announcement {
+                    name: osc_name,
+                    addr: SocketAddr::from((Ipv4Addr::new(192, 168, 1, 20), 9000)),
+                },
+                ExtractedService::Announcement {
+                    name: oscq_name,
+                    addr: SocketAddr::from((Ipv4Addr::new(192, 168, 1, 20), 50000)),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_service_infos_recognizes_goodbye_packets() {
+        let mut msg = Message::response(0, OpCode::Query);
+        msg.add_answer(Record::from_rdata(
+            Name::from_ascii("_osc._udp.local.").unwrap(),
+            0,
+            RData::PTR(PTR(instance_name())),
+        ));
+
+        assert_eq!(
+            extract_service_infos(&msg),
+            vec![ExtractedService::Goodbye {
+                name: instance_name(),
+            }]
+        );
     }
 
     #[test]
