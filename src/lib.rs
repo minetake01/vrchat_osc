@@ -179,7 +179,7 @@ fn find_local_ip_for_destination(dest_ip: IpAddr) -> Result<IpAddr, Error> {
         IpAddr::V6(_) => std::net::UdpSocket::bind("[::]:0")?,
     };
 
-    socket.connect((dest_ip, 0))?;
+    socket.connect((dest_ip, 80))?;
     Ok(socket.local_addr()?.ip())
 }
 
@@ -323,9 +323,14 @@ impl VRChatOsc {
             Some(ip) => ip,
             None => find_default_route_ipv4().ok_or(Error::NoValidInterface)?,
         };
-        *self.osc_ip.write().await = ip;
         let advertised_ip = find_local_ip_for_destination(ip)?;
-        self.mdns.set_advertised_ip(advertised_ip).await;
+        self.mdns.set_advertised_ip(advertised_ip).await?;
+        *self.osc_ip.write().await = ip;
+
+        let handles = self.service_handles.read().await;
+        for handle in handles.values() {
+            handle.osc_query.set_ip(advertised_ip).await;
+        }
         Ok(())
     }
 
@@ -380,9 +385,10 @@ impl VRChatOsc {
         let osc_local_addr = socket.local_addr()?; // Get the actual address it bound to.
 
         // Start OSCQuery server (HTTP server)
+        let advertised_ip = self.mdns.get_advertised_ip().await;
         let host_info = HostInfo::new(
             service_name.to_string(),
-            osc_local_addr.ip(),   // Use the IP of the OSC server.
+            advertised_ip,         // Use the reachable advertised IP instead of 0.0.0.0.
             osc_local_addr.port(), // Use the port of the OSC server.
         );
         let mut osc_query = OscQuery::new(host_info, parameters);
@@ -406,10 +412,21 @@ impl VRChatOsc {
                         }
                     }
                     Err(e) => {
-                        if e.kind() == std::io::ErrorKind::ConnectionReset
-                            || e.kind() == std::io::ErrorKind::BrokenPipe
-                        {
-                            log::warn!("Socket connection error ({}). Task for {:?} might need to be restarted or interface is down.", e, socket.local_addr().ok());
+                        if e.kind() == std::io::ErrorKind::ConnectionReset {
+                            // On Windows, ICMP Port Unreachable can surface as WSAECONNRESET on
+                            // UDP sockets; the socket stays usable, so continue receiving.
+                            log::debug!(
+                                "Ignoring UDP ConnectionReset on OSC socket {:?}: {}",
+                                socket.local_addr().ok(),
+                                e
+                            );
+                            continue;
+                        } else if e.kind() == std::io::ErrorKind::BrokenPipe {
+                            log::warn!(
+                                "Socket connection error ({}). Task for {:?} might need to be restarted or interface is down.",
+                                e,
+                                socket.local_addr().ok()
+                            );
                             break;
                         } else {
                             log::warn!(
@@ -714,6 +731,24 @@ mod tests {
 
         assert!(matches!(result, Err(Error::ServiceAlreadyRegistered(_))));
         assert_eq!(vrchat_osc.list_services().await, vec!["Test Service"]);
+        vrchat_osc.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn set_osc_ip_rejects_ip_family_change_without_mutating_state() {
+        let orig = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let vrchat_osc = VRChatOsc::new(Some(orig)).await.unwrap();
+
+        let err = vrchat_osc
+            .set_osc_ip(Some(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            Error::MdnsError(MdnsError::IpFamilyMismatch { .. })
+        ));
+        assert_eq!(vrchat_osc.get_osc_ip().await, orig);
         vrchat_osc.shutdown().await;
     }
 }

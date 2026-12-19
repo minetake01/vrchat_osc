@@ -38,6 +38,12 @@ pub enum Error {
 
     #[error("Failed to bind any sockets for mDNS.")]
     AnySocketBindError,
+
+    #[error("Cannot change advertised IP family from {current} to {requested}")]
+    IpFamilyMismatch { current: IpAddr, requested: IpAddr },
+
+    #[error("No network interface found for IP address {0}")]
+    InterfaceNotFound(IpAddr),
 }
 
 /// Main structure for handling mDNS service discovery and advertisement
@@ -123,48 +129,108 @@ impl Mdns {
     /// Sets the advertised IP address for mDNS responses.
     ///
     /// This changes the IP address that will be included in A/AAAA records
-    /// when responding to mDNS queries. Also updates the multicast interface.
+    /// when responding to mDNS queries, updates both multicast group membership
+    /// and outbound multicast interface, and re-announces any registered services.
     ///
     /// # Arguments
     /// * `ip` - The new IP address to advertise.
     ///
-    /// # Note
-    /// The new IP must be of the same family (IPv4/IPv6) as the original.
-    /// Changing between IPv4 and IPv6 is not supported.
-    pub async fn set_advertised_ip(&self, ip: IpAddr) {
-        // Update the multicast interface
-        match ip {
-            IpAddr::V4(ipv4) => {
-                let sock_ref = socket2::SockRef::from(&self.socket);
-                if let Err(e) = sock_ref.set_multicast_if_v4(&ipv4) {
-                    log::error!("Failed to set multicast IPv4 interface to {}: {}", ipv4, e);
-                } else {
-                    log::debug!("Set multicast IPv4 interface to {}", ipv4);
+    /// # Errors
+    /// Returns [`Error::IpFamilyMismatch`] if `ip` has a different IP family than
+    /// the current socket, [`Error::InterfaceNotFound`] if no local interface matches
+    /// an IPv6 address, or [`Error::IoError`] if multicast socket reconfiguration fails.
+    pub async fn set_advertised_ip(&self, ip: IpAddr) -> Result<(), Error> {
+        let mut guard = self.advertised_ip.write().await;
+        let old_ip = *guard;
+        if old_ip == ip {
+            return Ok(());
+        }
+
+        let sock_ref = socket2::SockRef::from(&self.socket);
+        match (old_ip, ip) {
+            (IpAddr::V4(old_v4), IpAddr::V4(new_v4)) => {
+                sock_ref.join_multicast_v4(&MDNS_IPV4_ADDR, &new_v4)?;
+                if let Err(e) = sock_ref.set_multicast_if_v4(&new_v4) {
+                    let _ = sock_ref.leave_multicast_v4(&MDNS_IPV4_ADDR, &new_v4);
+                    return Err(e.into());
                 }
+                if let Err(e) = sock_ref.leave_multicast_v4(&MDNS_IPV4_ADDR, &old_v4) {
+                    log::warn!(
+                        "Failed to leave previous mDNS IPv4 multicast group on {}: {}",
+                        old_v4,
+                        e
+                    );
+                }
+                log::debug!(
+                    "Switched mDNS IPv4 multicast interface from {} to {}",
+                    old_v4,
+                    new_v4
+                );
             }
-            IpAddr::V6(_) => {
-                // Get current interface addresses for IPv6 interface lookup
-                if let Ok(if_addrs) = if_addrs::get_if_addrs() {
-                    let if_index = get_interface_index(&ip, &if_addrs).unwrap_or(0);
-                    let sock_ref = socket2::SockRef::from(&self.socket);
-                    if let Err(e) = sock_ref.set_multicast_if_v6(if_index) {
-                        log::error!(
-                            "Failed to set multicast IPv6 interface to index {}: {}",
-                            if_index,
-                            e
-                        );
-                    } else {
-                        log::debug!("Set multicast IPv6 interface to index {}", if_index);
-                    }
-                } else {
-                    log::error!("Failed to get interface addresses for IPv6 multicast setup");
+            (IpAddr::V6(_), IpAddr::V6(_)) => {
+                let if_addrs = if_addrs::get_if_addrs()?;
+                let new_index =
+                    get_interface_index(&ip, &if_addrs).ok_or(Error::InterfaceNotFound(ip))?;
+                let old_index = get_interface_index(&old_ip, &if_addrs);
+
+                sock_ref.join_multicast_v6(&MDNS_IPV6_ADDR, new_index)?;
+                if let Err(e) = sock_ref.set_multicast_if_v6(new_index) {
+                    let _ = sock_ref.leave_multicast_v6(&MDNS_IPV6_ADDR, new_index);
+                    return Err(e.into());
                 }
+                if let Some(old_index) = old_index {
+                    if old_index != new_index {
+                        if let Err(e) = sock_ref.leave_multicast_v6(&MDNS_IPV6_ADDR, old_index) {
+                            log::warn!(
+                                "Failed to leave previous mDNS IPv6 multicast group on index {}: {}",
+                                old_index,
+                                e
+                            );
+                        }
+                    }
+                }
+                log::debug!(
+                    "Switched mDNS IPv6 multicast interface to index {}",
+                    new_index
+                );
+            }
+            _ => {
+                return Err(Error::IpFamilyMismatch {
+                    current: old_ip,
+                    requested: ip,
+                });
             }
         }
 
-        let mut guard = self.advertised_ip.write().await;
         *guard = ip;
+        drop(guard);
         log::info!("Updated advertised IP to: {}", ip);
+
+        let registered: Vec<(Name, u16)> = {
+            let services_guard = self.registered_services.read().await;
+            services_guard
+                .values()
+                .flat_map(|instances| {
+                    instances
+                        .iter()
+                        .map(|(name, &port)| (name.clone(), port))
+                })
+                .collect()
+        };
+        for (instance_name, port) in registered {
+            if let Err(e) =
+                send_mdns_announcement(&self.socket, &instance_name, port, &self.advertised_ip)
+                    .await
+            {
+                log::error!(
+                    "Failed to re-announce {} after IP update: {}",
+                    instance_name,
+                    e
+                );
+            }
+        }
+
+        Ok(())
     }
 
     /// Gets the currently advertised IP address.
