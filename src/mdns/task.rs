@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use hickory_proto::{
@@ -12,6 +13,7 @@ use hickory_proto::{
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, RwLock},
+    time::Instant,
 };
 
 use crate::mdns::{MDNS_IPV4_ADDR, MDNS_IPV6_ADDR, MDNS_PORT};
@@ -20,6 +22,9 @@ use super::utils::{create_mdns_response_message, extract_service_infos, Extracte
 
 /// Size of the buffer used for receiving UDP packets. 4KB is a common size.
 const BUFFER_SIZE: usize = 4096;
+
+/// Grace period before deleting a cache entry after an mDNS goodbye packet (RFC 6762 Section 10.1).
+const GOODBYE_GRACE_PERIOD: Duration = Duration::from_secs(1);
 
 /// Background Tokio task to handle incoming mDNS messages (queries and responses) on a single UDP socket.
 ///
@@ -48,10 +53,27 @@ pub async fn server_task(
     advertised_ip: Arc<RwLock<IpAddr>>,
 ) {
     let mut buf = [0u8; BUFFER_SIZE]; // Initialize buffer
+    let mut pending_goodbyes: HashMap<Name, Instant> = HashMap::new();
 
     loop {
-        // Attempt to receive data from the UDP socket with sender address.
-        let (len, src_addr) = match socket.recv_from(&mut buf).await {
+        // Attempt to receive data from the UDP socket with sender address,
+        // while expiring any pending RFC 6762 Section 10.1 goodbye entries on time.
+        let recv_result = match pending_goodbyes.values().copied().min() {
+            Some(next_deadline) => {
+                match tokio::time::timeout_at(next_deadline, socket.recv_from(&mut buf)).await {
+                    Ok(res) => Some(res),
+                    Err(_) => None,
+                }
+            }
+            None => Some(socket.recv_from(&mut buf).await),
+        };
+
+        let Some(recv_result) = recv_result else {
+            expire_pending_goodbyes(&mut pending_goodbyes, &service_cache, Instant::now()).await;
+            continue;
+        };
+
+        let (len, src_addr) = match recv_result {
             Ok(v) => v,
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::ConnectionReset {
@@ -132,6 +154,7 @@ pub async fn server_task(
                     &registered_services,
                     &service_cache,
                     &follow_services,
+                    &mut pending_goodbyes,
                 )
                 .await;
             }
@@ -302,6 +325,29 @@ async fn handle_query(
     }
 }
 
+async fn expire_pending_goodbyes(
+    pending_goodbyes: &mut HashMap<Name, Instant>,
+    service_cache: &Arc<RwLock<HashMap<Name, SocketAddr>>>,
+    now: Instant,
+) {
+    let expired: Vec<Name> = pending_goodbyes
+        .iter()
+        .filter_map(|(name, &deadline)| (deadline <= now).then(|| name.clone()))
+        .collect();
+
+    if expired.is_empty() {
+        return;
+    }
+
+    let mut cache_guard = service_cache.write().await;
+    for name in expired {
+        pending_goodbyes.remove(&name);
+        if cache_guard.remove(&name).is_some() {
+            log::debug!("Removed service from cache after mDNS goodbye grace period: {}", name);
+        }
+    }
+}
+
 /// Handles an incoming mDNS response message.
 ///
 /// It extracts service information (instance name, address, port) from PTR, SRV,
@@ -315,12 +361,14 @@ async fn handle_query(
 /// * `registered_services` - Read-only access to the map of locally registered services.
 /// * `service_cache` - Writable access to the cache of discovered services.
 /// * `follow_services` - Read-only access to the set of service types being followed.
+/// * `pending_goodbyes` - Pending RFC 6762 Section 10.1 goodbye expirations.
 async fn handle_response(
     response_message: Message,
     notifier_tx: &mpsc::Sender<(Name, SocketAddr)>,
     registered_services: &Arc<RwLock<HashMap<Name, HashMap<Name, u16>>>>,
     service_cache: &Arc<RwLock<HashMap<Name, SocketAddr>>>,
     follow_services: &Arc<RwLock<HashSet<Name>>>,
+    pending_goodbyes: &mut HashMap<Name, Instant>,
 ) {
     let extracted = extract_service_infos(&response_message);
     if extracted.is_empty() {
@@ -331,9 +379,16 @@ async fn handle_response(
     for entry in extracted {
         match entry {
             ExtractedService::Goodbye { name } => {
-                let mut cache_guard = service_cache.write().await;
-                if cache_guard.remove(&name).is_some() {
-                    log::debug!("Removed service from cache on mDNS goodbye: {}", name);
+                // RFC 6762 Section 10.1: keep the record for 1 second so another responder
+                // can rescue it before deletion.
+                if service_cache.read().await.contains_key(&name) {
+                    let deadline = Instant::now() + GOODBYE_GRACE_PERIOD;
+                    pending_goodbyes.entry(name.clone()).or_insert(deadline);
+                    log::debug!(
+                        "Scheduled service removal after {:?} on mDNS goodbye: {}",
+                        GOODBYE_GRACE_PERIOD,
+                        name
+                    );
                 }
             }
             ExtractedService::Announcement {
@@ -360,6 +415,12 @@ async fn handle_response(
                 };
 
                 if is_following {
+                    if pending_goodbyes.remove(&discovered_instance_name).is_some() {
+                        log::debug!(
+                            "Cancelled pending mDNS goodbye on fresh announcement: {}",
+                            discovered_instance_name
+                        );
+                    }
                     let mut cache_guard = service_cache.write().await;
                     let old_value =
                         cache_guard.insert(discovered_instance_name.clone(), discovered_addr);
@@ -398,5 +459,116 @@ async fn handle_response(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::rr::{
+        rdata::{A, PTR, SRV},
+        RData, Record,
+    };
+    use std::net::Ipv4Addr;
+
+    fn goodbye_message(instance: &Name) -> Message {
+        let mut msg = Message::response(0, hickory_proto::op::OpCode::Query);
+        msg.add_answer(Record::from_rdata(
+            instance.trim_to(3),
+            0,
+            RData::PTR(PTR(instance.clone())),
+        ));
+        msg
+    }
+
+    fn announcement_message(instance: &Name, addr: SocketAddr) -> Message {
+        let host = Name::from_ascii("peer.local.").unwrap();
+        let IpAddr::V4(ipv4) = addr.ip() else {
+            unreachable!();
+        };
+        let mut msg = Message::response(0, hickory_proto::op::OpCode::Query);
+        msg.add_answer(Record::from_rdata(
+            instance.trim_to(3),
+            120,
+            RData::PTR(PTR(instance.clone())),
+        ));
+        msg.add_additional(Record::from_rdata(
+            instance.clone(),
+            120,
+            RData::SRV(SRV::new(0, 0, addr.port(), host.clone())),
+        ));
+        msg.add_additional(Record::from_rdata(host, 120, RData::A(A(ipv4))));
+        msg
+    }
+
+    #[tokio::test]
+    async fn goodbye_waits_one_second_before_removing_from_cache() {
+        let instance = Name::from_ascii("VRChat-Client-1._osc._udp.local.").unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 20), 9000));
+        let (tx, _rx) = mpsc::channel(8);
+        let registered = Arc::new(RwLock::new(HashMap::new()));
+        let cache = Arc::new(RwLock::new(HashMap::from([(instance.clone(), addr)])));
+        let follow = Arc::new(RwLock::new(HashSet::from([instance.trim_to(3)])));
+        let mut pending = HashMap::new();
+
+        handle_response(
+            goodbye_message(&instance),
+            &tx,
+            &registered,
+            &cache,
+            &follow,
+            &mut pending,
+        )
+        .await;
+
+        // Still cached immediately after goodbye with a 1-second deadline.
+        assert_eq!(cache.read().await.get(&instance), Some(&addr));
+        let deadline = pending[&instance];
+
+        // Still cached just before the 1-second grace period elapses.
+        expire_pending_goodbyes(&mut pending, &cache, deadline - Duration::from_millis(1)).await;
+        assert_eq!(cache.read().await.get(&instance), Some(&addr));
+
+        // Removed once the 1-second grace period has elapsed.
+        expire_pending_goodbyes(&mut pending, &cache, deadline).await;
+        assert!(!cache.read().await.contains_key(&instance));
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fresh_announcement_rescues_service_during_goodbye_grace_period() {
+        let instance = Name::from_ascii("VRChat-Client-1._osc._udp.local.").unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 20), 9000));
+        let (tx, _rx) = mpsc::channel(8);
+        let registered = Arc::new(RwLock::new(HashMap::new()));
+        let cache = Arc::new(RwLock::new(HashMap::from([(instance.clone(), addr)])));
+        let follow = Arc::new(RwLock::new(HashSet::from([instance.trim_to(3)])));
+        let mut pending = HashMap::new();
+
+        handle_response(
+            goodbye_message(&instance),
+            &tx,
+            &registered,
+            &cache,
+            &follow,
+            &mut pending,
+        )
+        .await;
+        let deadline = pending[&instance];
+
+        handle_response(
+            announcement_message(&instance, addr),
+            &tx,
+            &registered,
+            &cache,
+            &follow,
+            &mut pending,
+        )
+        .await;
+
+        expire_pending_goodbyes(&mut pending, &cache, deadline + Duration::from_secs(1)).await;
+
+        assert_eq!(cache.read().await.get(&instance), Some(&addr));
+        assert!(pending.is_empty());
     }
 }
