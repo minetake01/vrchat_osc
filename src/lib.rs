@@ -134,13 +134,13 @@ pub struct VRChatOsc {
 
 /// Determines the local IPv4 address associated with the OS default route.
 ///
-/// Connects a temporary UDP socket to an RFC 5737 TEST-NET-1 address without
+/// Connects a temporary UDP socket to a public IPv4 address (`8.8.8.8:80`) without
 /// sending packets so the OS routing table selects the outbound interface.
 /// On hosts with a full-tunnel VPN or no default route, pass `Some(ip)` to
 /// [`VRChatOsc::new`] explicitly.
 fn find_default_route_ipv4() -> Option<IpAddr> {
     let socket = std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 80)).ok()?;
+    socket.connect((Ipv4Addr::new(8, 8, 8, 8), 80)).ok()?;
     match socket.local_addr().ok()?.ip() {
         ip if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
         _ => None,
