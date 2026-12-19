@@ -15,7 +15,7 @@ async fn main() -> Result<(), Error> {
         .init();
 
     // Initialize VRChatOsc instance.
-    // When None is passed, automatically selects a non-loopback IPv4 interface.
+    // When None is passed, automatically selects the OS default-route IPv4 interface.
     // Pass Some(IpAddr) to advertise on a specific network interface
     let vrchat_osc = Arc::new(VRChatOsc::new(None).await?);
 

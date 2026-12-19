@@ -4,16 +4,16 @@ This document describes known issues in VRChat's OSC/OSCQuery and mDNS implement
 
 ---
 
-## Issue 1: Advertising 127.0.0.1 on All Interfaces
+## Issue 1: Advertising Loopback or Wrong-Interface IP on mDNS
 
 ### Problem Details
-In VRChat, OSC is bound to `0.0.0.0` (all interfaces), while OSCQuery is bound to `127.0.0.1` (loopback). However, the IP address advertised via mDNS is `127.0.0.1` for all interfaces, regardless of which interface the service is actually bound to.
+In VRChat, OSC is bound to `0.0.0.0` (all interfaces), while OSCQuery is bound to `127.0.0.1` (loopback). In mDNS responses, OSCQuery (`_oscjson._tcp.local.`) advertises `127.0.0.1` across interfaces even though loopback is unreachable from external hosts, and OSC (`_osc._udp.local.`) may advertise an interface IP chosen by VRChat (such as a virtual/VPN adapter IP or `127.0.0.1`) rather than the LAN interface that received the query.
 
-This results in VRChat's services being discoverable via mDNS, even though they are unreachable from external networks.
+This makes VRChat's advertised mDNS addresses unreliable for determining which local interface to use when communicating over a LAN.
 
 ### Workaround in This Crate
 
-[`VRChatOsc::new()`](/src/lib.rs#L266-L323) accepts an `osc_ip` parameter (VRChat's IP address) and uses the [`find_local_ip_for_destination`](/src/lib.rs#L168-L192) function to determine the local interface IP that can reach that destination.
+[`VRChatOsc::new()`](/src/lib.rs#L258-L315) accepts an `osc_ip` parameter (VRChat's IP address, or `None` to use the OS default-route IPv4 interface) and uses the [`find_local_ip_for_destination`](/src/lib.rs#L160-L184) function to determine the local interface IP that can reach that destination.
 
 ```rust
 // Let the OS routing table determine the appropriate interface
@@ -21,13 +21,14 @@ fn find_local_ip_for_destination(dest_ip: IpAddr) -> Result<IpAddr, Error> {
     if dest_ip.is_loopback() {
         return Ok(dest_ip);
     }
+    // ...check local interface addresses first...
     let socket = match dest_ip { ... };
-    socket.connect((dest_ip, 0))?;
+    socket.connect((dest_ip, 80))?;
     Ok(socket.local_addr()?.ip())
 }
 ```
 
-This `advertised_ip` is passed to [`Mdns::new()`](/src/mdns.rs#L87-L121) and then used for the A/AAAA records.
+This `advertised_ip` is passed to [`Mdns::new()`](/src/mdns.rs#L93-L127) and then used for the A/AAAA records and `HOST_INFO`'s `OSC_IP`.
 
 ---
 
@@ -38,7 +39,7 @@ VRChat registers the IP address from the first A record in an mDNS response as a
 
 ### Workaround in This Crate
 
-The [`setup_multicast_socket`](/src/mdns/utils.rs#L57-L117) function joins the multicast group and sets the multicast transmission interface for **only** the single `advertised_ip` interface.
+The [`setup_multicast_socket`](/src/mdns/utils.rs#L57-L122) function joins the multicast group and sets the multicast transmission interface for **only** the single `advertised_ip` interface.
 
 ```rust
 // For IPv4
@@ -61,7 +62,7 @@ VRChat does not recognize a service unless the mDNS response contains a PTR reco
 
 ### Workaround in This Crate
 
-The [`create_mdns_response_message`](/src/mdns/utils.rs#L185-L235) function explicitly places the PTR record in the **Answers section**.
+The [`create_mdns_response_message`](/src/mdns/utils.rs#L190-L240) function explicitly places the PTR record in the **Answers section**.
 
 ```rust
 pub fn create_mdns_response_message(
@@ -92,4 +93,4 @@ pub fn create_mdns_response_message(
 }
 ```
 
-Similarly, the [`extract_service_info`](/src/mdns/utils.rs#L248-L347) function requires a PTR record when parsing responses to extract service information.
+Similarly, the [`extract_service_infos`](/src/mdns/utils.rs#L256-L331) function requires a PTR record when parsing responses to extract service information.
