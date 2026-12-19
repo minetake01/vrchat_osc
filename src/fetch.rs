@@ -86,7 +86,9 @@ where
     // `res.collect()` consumes the body and returns a future that resolves to the aggregated body.
     let body_bytes = res.collect().await?.to_bytes();
 
-    if !status.is_success() {
+    // OSCQuery returns 204 No Content for invalid or unsupported attribute queries,
+    // and 204 carries no JSON body to deserialize.
+    if !status.is_success() || status == axum::http::StatusCode::NO_CONTENT {
         return Err(Error::UnexpectedStatus {
             status,
             body: String::from_utf8_lossy(&body_bytes).into_owned(),
@@ -123,6 +125,10 @@ mod tests {
             .route(
                 "/missing",
                 get(|| async { (StatusCode::NOT_FOUND, "OSC Path not found").into_response() }),
+            )
+            .route(
+                "/no-content",
+                get(|| async { StatusCode::NO_CONTENT.into_response() }),
             );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -144,6 +150,23 @@ mod tests {
             Error::UnexpectedStatus { status, body } => {
                 assert_eq!(status, StatusCode::NOT_FOUND);
                 assert_eq!(body, "OSC Path not found");
+            }
+            other => panic!("expected UnexpectedStatus, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_returns_unexpected_status_for_no_content_response() {
+        let addr = spawn_test_server().await;
+
+        let err = fetch::<_, serde_json::Value>(addr, "/no-content")
+            .await
+            .unwrap_err();
+
+        match err {
+            Error::UnexpectedStatus { status, body } => {
+                assert_eq!(status, StatusCode::NO_CONTENT);
+                assert!(body.is_empty());
             }
             other => panic!("expected UnexpectedStatus, got {other:?}"),
         }
